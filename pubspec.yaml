@@ -5,7 +5,15 @@ description: >
   a Flutter widget tree. Renders one bounded line/row at a time, so output
   size never grows with receipt length.
 version: 0.0.1
-homepage:
+homepage: https://github.com/Pritom-Chaki/thermal_unicode_print
+repository: https://github.com/Pritom-Chaki/thermal_unicode_print
+issue_tracker: https://github.com/Pritom-Chaki/thermal_unicode_print/issues
+topics:
+  - printing
+  - thermal-printer
+  - bangla
+  - unicode
+  - escpos
 
 environment:
   sdk: ^3.12.1

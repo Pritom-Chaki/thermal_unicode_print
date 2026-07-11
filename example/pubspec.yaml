@@ -39,6 +39,11 @@ dependencies:
     path: ../
   esc_pos_utils_plus: ^2.0.4
   print_bluetooth_thermal: ^1.1.9
+  # print_bluetooth_thermal doesn't actually request the Android 12+ runtime
+  # Bluetooth permissions itself (its native ActivityCompat.requestPermissions
+  # call is dead code) — it just silently hangs if they aren't granted. So the
+  # app has to request them before calling any plugin method.
+  permission_handler: ^12.0.3
 
 dev_dependencies:
   flutter_test:

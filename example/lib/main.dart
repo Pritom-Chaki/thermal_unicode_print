@@ -1,7 +1,7 @@
-import 'dart:typed_data';
-
 import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:thermal_unicode_print/thermal_unicode_print.dart';
 
@@ -10,7 +10,17 @@ import 'package:thermal_unicode_print/thermal_unicode_print.dart';
 // a Bangla receipt with no internet connection.
 const String _banglaFont = 'NotoSansBengali';
 
-void main() {
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  // Pubspec-declared fonts load asynchronously in the background and don't
+  // block the first frame, so the very first receipt preview could
+  // otherwise render with a fallback font for one frame before the real one
+  // swaps in. Preloading here avoids that flash.
+  final fontBytes = await rootBundle.load(
+    'assets/fonts/NotoSansBengali-Variable.ttf',
+  );
+  await (FontLoader(_banglaFont)..addFont(Future.value(fontBytes))).load();
+
   runApp(const DemoApp());
 }
 
@@ -163,7 +173,28 @@ class _ReceiptDemoPageState extends State<ReceiptDemoPage> {
     ];
   }
 
+  // print_bluetooth_thermal never requests Android 12+ runtime Bluetooth
+  // permissions itself (its native permission-request code path is dead) —
+  // it just silently hangs if they aren't granted. So every entry point that
+  // touches the plugin has to secure permissions first.
+  Future<bool> _ensureBluetoothPermissions() async {
+    final statuses = await [
+      Permission.bluetoothScan,
+      Permission.bluetoothConnect,
+    ].request();
+    final granted = statuses.values.every((s) => s.isGranted);
+    if (!granted) {
+      setState(
+        () => _status =
+            'Bluetooth permission denied. Enable it in system settings to '
+            'find or connect to printers.',
+      );
+    }
+    return granted;
+  }
+
   Future<void> _findPairedDevices() async {
+    if (!await _ensureBluetoothPermissions()) return;
     setState(() => _status = 'Scanning paired devices…');
     final devices = await PrintBluetoothThermal.pairedBluetooths;
     setState(() {
@@ -175,6 +206,7 @@ class _ReceiptDemoPageState extends State<ReceiptDemoPage> {
   }
 
   Future<void> _connect(BluetoothInfo device) async {
+    if (!await _ensureBluetoothPermissions()) return;
     setState(() => _connecting = true);
     final ok = await PrintBluetoothThermal.connect(
       macPrinterAddress: device.macAdress,

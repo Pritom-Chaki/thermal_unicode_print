@@ -1,31 +1,44 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:image/image.dart' as img;
 
 import 'thermal_cell.dart';
 
 /// Renders Unicode text (Bangla, Arabic, Devanagari, any complex script)
-/// straight to a raster image using `dart:ui`, without ever building a
-/// Flutter widget tree, showing a dialog, or screenshotting a
-/// `RepaintBoundary`.
+/// straight to a raster image using real `Text`/`Row` widgets — without ever
+/// showing a dialog or putting anything the user can see on screen.
 ///
 /// Most ESC/POS thermal printers only understand a handful of Latin
 /// codepages, so text in scripts they don't support has to travel as a
-/// bitmap. The common workaround is to render an on-screen widget and
-/// screenshot it — but that ties printing to the widget tree/BuildContext,
-/// and screenshotting a whole multi-item receipt as one image means the
-/// bitmap (and the memory `toImage()` needs) grows unbounded with content
-/// length, which can crash the app on large receipts.
+/// bitmap. The common workaround is to screenshot a whole multi-item receipt
+/// as one on-screen widget — but that means the bitmap (and the memory
+/// `toImage()` needs) grows unbounded with content length, which can crash
+/// the app on large receipts.
 ///
-/// This renderer avoids both problems: each call renders exactly one bounded
-/// unit (a text line or a single row) directly onto a `Canvas` sized to the
-/// printer's dot width, with no dependency on anything being on screen. Emit
-/// a receipt by calling [textLine]/[row] once per line, same as you'd call
+/// This renderer avoids that: each call renders exactly one bounded unit (a
+/// text line or a single row) sized to the printer's dot width. Emit a
+/// receipt by calling [textLine]/[row] once per line, same as you'd call
 /// `Generator.text`/`Generator.row` for Latin text — output size per call
 /// stays constant no matter how many lines the whole receipt has.
+///
+/// Text is painted through a real `Text` widget (`RenderParagraph`), not a
+/// manually-managed `TextPainter`/`Canvas.drawParagraph` call. On some
+/// Android devices' Impeller implementations, a `TextPainter` painted
+/// outside of `RenderParagraph`'s own code path produces a correctly *laid
+/// out* (non-zero height) but completely blank image — no exception, no
+/// error, just zero ink — even when it runs inside a real, on-screen,
+/// composited frame. A `Text` widget in the same spot renders fine. So each
+/// call briefly mounts real widgets in the nearest `Overlay`, positioned
+/// outside the viewport, captures them via `RenderRepaintBoundary`, then
+/// removes them. This needs a `MaterialApp`/`CupertinoApp`/`WidgetsApp` (or
+/// any ancestor `Overlay`) already mounted — call these after `runApp`, not
+/// from `main()` itself.
 ///
 /// Each render method comes in three forms:
 ///  * `...Image()` — the raw [img.Image], if you want to compose it further.
@@ -45,28 +58,15 @@ class ThermalUnicodeRenderer {
     TextStyle style = const TextStyle(fontSize: 28, color: _black),
     TextAlign align = TextAlign.left,
     EdgeInsets padding = EdgeInsets.zero,
-  }) async {
-    final double maxWidth = dotsWidth - padding.horizontal;
-    final TextPainter painter = TextPainter(
-      text: TextSpan(text: text, style: style),
-      textAlign: align,
-      textDirection: TextDirection.ltr,
-      maxLines: null,
-    )..layout(maxWidth: maxWidth <= 0 ? dotsWidth.toDouble() : maxWidth);
-
-    final double height = painter.height + padding.vertical;
-    final ui.PictureRecorder recorder = ui.PictureRecorder();
-    final Canvas canvas = Canvas(
-      recorder,
-      Rect.fromLTWH(0, 0, dotsWidth.toDouble(), height),
+  }) {
+    return _captureWidget(
+      Container(
+        width: dotsWidth.toDouble(),
+        padding: padding,
+        color: _white,
+        child: Text(text, style: style, textAlign: align),
+      ),
     );
-    canvas.drawRect(
-      Rect.fromLTWH(0, 0, dotsWidth.toDouble(), height),
-      _whitePaint,
-    );
-    painter.paint(canvas, Offset(padding.left, padding.top));
-
-    return _finish(recorder, height.ceil());
   }
 
   /// Same as [textLineImage], encoded as PNG bytes for an on-screen preview.
@@ -109,65 +109,37 @@ class ThermalUnicodeRenderer {
     List<ThermalCell> cells, {
     TextStyle style = const TextStyle(fontSize: 24, color: _black),
     double columnGap = 6,
-  }) async {
+  }) {
     if (cells.isEmpty) {
-      final ui.PictureRecorder emptyRecorder = ui.PictureRecorder();
-      Canvas(
-        emptyRecorder,
-        Rect.fromLTWH(0, 0, dotsWidth.toDouble(), 1),
-      ).drawRect(Rect.fromLTWH(0, 0, dotsWidth.toDouble(), 1), _whitePaint);
-      return _finish(emptyRecorder, 1);
+      return _captureWidget(
+        Container(width: dotsWidth.toDouble(), height: 1, color: _white),
+      );
     }
 
-    final int totalFlex = cells.fold(0, (sum, c) => sum + c.flex);
-    final double totalGap = columnGap * (cells.length - 1);
-    final double usableWidth = dotsWidth - totalGap;
-
-    // Lay every cell out first so we know the tallest one before painting.
-    final List<TextPainter> painters = [];
-    final List<double> widths = [];
-    double x = 0;
-    for (int i = 0; i < cells.length; i++) {
-      final ThermalCell cell = cells[i];
-      final bool isLast = i == cells.length - 1;
-      final double cellWidth = isLast
-          ? (dotsWidth - x)
-          : (usableWidth * cell.flex / totalFlex);
-      final TextStyle cellStyle = cell.bold
-          ? style.copyWith(fontWeight: FontWeight.bold)
-          : style;
-      final TextPainter painter = TextPainter(
-        text: TextSpan(text: cell.text, style: cellStyle),
-        textAlign: cell.align,
-        textDirection: TextDirection.ltr,
-        maxLines: null,
-      )..layout(maxWidth: cellWidth <= 0 ? 1 : cellWidth);
-      painters.add(painter);
-      widths.add(cellWidth);
-      x += cellWidth + columnGap;
-    }
-
-    final double rowHeight = painters
-        .map((p) => p.height)
-        .fold<double>(0, (max, h) => h > max ? h : max);
-
-    final ui.PictureRecorder recorder = ui.PictureRecorder();
-    final Canvas canvas = Canvas(
-      recorder,
-      Rect.fromLTWH(0, 0, dotsWidth.toDouble(), rowHeight),
+    return _captureWidget(
+      Container(
+        width: dotsWidth.toDouble(),
+        color: _white,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (int i = 0; i < cells.length; i++) ...[
+              if (i > 0) SizedBox(width: columnGap),
+              Expanded(
+                flex: cells[i].flex,
+                child: Text(
+                  cells[i].text,
+                  style: cells[i].bold
+                      ? style.copyWith(fontWeight: FontWeight.bold)
+                      : style,
+                  textAlign: cells[i].align,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
-    canvas.drawRect(
-      Rect.fromLTWH(0, 0, dotsWidth.toDouble(), rowHeight),
-      _whitePaint,
-    );
-
-    double cellX = 0;
-    for (int i = 0; i < painters.length; i++) {
-      painters[i].paint(canvas, Offset(cellX, 0));
-      cellX += widths[i] + columnGap;
-    }
-
-    return _finish(recorder, rowHeight.ceil());
   }
 
   /// Same as [rowImage], encoded as PNG bytes for an on-screen preview.
@@ -206,22 +178,15 @@ class ThermalUnicodeRenderer {
   Future<img.Image> dividerImage({
     double thickness = 2,
     double verticalPadding = 6,
-  }) async {
-    final double height = thickness + verticalPadding * 2;
-    final ui.PictureRecorder recorder = ui.PictureRecorder();
-    final Canvas canvas = Canvas(
-      recorder,
-      Rect.fromLTWH(0, 0, dotsWidth.toDouble(), height),
+  }) {
+    return _captureWidget(
+      Container(
+        width: dotsWidth.toDouble(),
+        color: _white,
+        padding: EdgeInsets.symmetric(vertical: verticalPadding),
+        child: Container(height: thickness, color: _black),
+      ),
     );
-    canvas.drawRect(
-      Rect.fromLTWH(0, 0, dotsWidth.toDouble(), height),
-      _whitePaint,
-    );
-    canvas.drawRect(
-      Rect.fromLTWH(0, verticalPadding, dotsWidth.toDouble(), thickness),
-      _blackPaint,
-    );
-    return _finish(recorder, height.ceil());
   }
 
   /// Same as [dividerImage], encoded as PNG bytes for an on-screen preview.
@@ -250,29 +215,110 @@ class ThermalUnicodeRenderer {
     return generator.imageRaster(raster, align: PosAlign.left);
   }
 
-  Future<img.Image> _finish(ui.PictureRecorder recorder, int height) async {
-    final int safeHeight = height < 1 ? 1 : height;
-    final ui.Image uiImage = await recorder.endRecording().toImage(
-      dotsWidth,
-      safeHeight,
+  /// Mounts [child] in the nearest `Overlay`, lets it go through one real
+  /// frame, captures it via `RenderRepaintBoundary`, then unmounts it. See
+  /// the class doc for why this — not a detached `TextPainter`/`Canvas` — is
+  /// what reliably renders complex-script text on Android.
+  Future<img.Image> _captureWidget(Widget child) async {
+    // Dart executes an async function body synchronously up to its first
+    // `await`. Callers typically invoke this from inside a widget's build
+    // method (e.g. FutureBuilder.future), so yield first — inserting an
+    // OverlayEntry mid-build throws.
+    await Future<void>.delayed(Duration.zero);
+
+    final OverlayState overlay = _findOverlay();
+    final GlobalKey boundaryKey = GlobalKey();
+    final Completer<void> painted = Completer<void>();
+    late final OverlayEntry entry;
+
+    entry = OverlayEntry(
+      builder: (context) {
+        SchedulerBinding.instance.addPostFrameCallback((_) {
+          if (!painted.isCompleted) painted.complete();
+        });
+        return Positioned(
+          left: -dotsWidth - 10000,
+          top: 0,
+          width: dotsWidth.toDouble(),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            // A style with no explicit color (the common case — callers
+            // rarely repeat `color: Colors.black` on every TextStyle)
+            // inherits from the nearest DefaultTextStyle. With no
+            // MaterialApp/theme ancestor here, that would otherwise fall
+            // back to Flutter's placeholder debug style (red text, yellow
+            // underline) instead of sane black-on-white receipt text.
+            child: DefaultTextStyle(
+              style: const TextStyle(color: _black),
+              child: RepaintBoundary(key: boundaryKey, child: child),
+            ),
+          ),
+        );
+      },
     );
-    final ByteData? rgba = await uiImage.toByteData(
-      format: ui.ImageByteFormat.rawRgba,
-    );
-    uiImage.dispose();
-    if (rgba == null) {
-      return img.Image(width: dotsWidth, height: safeHeight);
+
+    overlay.insert(entry);
+    try {
+      await painted.future;
+      // One extra frame so the glyph atlas from this frame's on-screen
+      // submission is available before we read the boundary back.
+      await SchedulerBinding.instance.endOfFrame;
+
+      final RenderRepaintBoundary boundary =
+          boundaryKey.currentContext!.findRenderObject()
+              as RenderRepaintBoundary;
+      final ui.Image uiImage = await boundary.toImage(pixelRatio: 1.0);
+      final int width = uiImage.width;
+      final int height = uiImage.height < 1 ? 1 : uiImage.height;
+      final ByteData? rgba = await uiImage.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      );
+      uiImage.dispose();
+      if (rgba == null) {
+        return img.Image(width: width, height: height);
+      }
+      return img.Image.fromBytes(
+        width: width,
+        height: height,
+        bytes: rgba.buffer,
+        numChannels: 4,
+        order: img.ChannelOrder.rgba,
+      );
+    } finally {
+      entry.remove();
     }
-    return img.Image.fromBytes(
-      width: dotsWidth,
-      height: safeHeight,
-      bytes: rgba.buffer,
-      numChannels: 4,
-      order: img.ChannelOrder.rgba,
-    );
+  }
+
+  OverlayState _findOverlay() {
+    final Element? root = WidgetsBinding.instance.rootElement;
+    if (root == null) {
+      throw StateError(
+        'ThermalUnicodeRenderer needs a running app — call this after '
+        'runApp(), not from main() before it.',
+      );
+    }
+    OverlayState? found;
+    void visit(Element element) {
+      if (found != null) return;
+      if (element is StatefulElement && element.state is OverlayState) {
+        found = element.state as OverlayState;
+        return;
+      }
+      element.visitChildren(visit);
+    }
+
+    visit(root);
+    final OverlayState? result = found;
+    if (result == null) {
+      throw StateError(
+        'ThermalUnicodeRenderer could not find an Overlay in the widget '
+        'tree. Wrap the app in a MaterialApp/CupertinoApp/WidgetsApp (or '
+        'add an explicit Overlay) before rendering.',
+      );
+    }
+    return result;
   }
 }
 
 const Color _black = Color(0xFF000000);
-final Paint _whitePaint = Paint()..color = const Color(0xFFFFFFFF);
-final Paint _blackPaint = Paint()..color = _black;
+const Color _white = Color(0xFFFFFFFF);
